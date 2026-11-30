@@ -1,14 +1,22 @@
 """Handling of one email.
 
-Step 6: run the guards, save the email, and send a fixed acknowledgement reply.
-The AI replaces the fixed text in a later step.
+Step 8: guards -> save -> AI decides -> send reply -> (label needs-human if escalated).
 """
 
 import logging
 from email.utils import parseaddr
 
 from app import db
-from app.gmail import PROCESSED_LABEL, Gmail, get_body, get_headers
+from app.ai.decide import decide
+from app.gmail import (
+    ESCALATED_LABEL,
+    PROCESSED_LABEL,
+    Gmail,
+    format_thread,
+    get_body,
+    get_headers,
+    has_attachments,
+)
 from app.guards import skip_reason
 
 logger = logging.getLogger(__name__)
@@ -16,15 +24,9 @@ logger = logging.getLogger(__name__)
 # After this many failed tries we give up, so a broken email can't loop forever.
 MAX_ATTEMPTS = 3
 
-ACKNOWLEDGEMENT = """Hi,
-
-Thanks for your email. We received your message and will get back to you soon.
-
-Harbor & Pine support"""
-
 
 def handle_message(gmail: Gmail, message_id: str) -> None:
-    """Claim the email, process it, and record the outcome. (Unchanged from Step 5.)"""
+    """Claim the email, process it, and record the outcome."""
     event = db.start_event(message_id)
     if event is None:
         gmail.add_label(message_id, PROCESSED_LABEL)
@@ -42,11 +44,10 @@ def handle_message(gmail: Gmail, message_id: str) -> None:
 
 
 def process(gmail: Gmail, message_id: str) -> tuple[str, dict]:
-    """Guards -> save the incoming email -> send the acknowledgement -> save our reply."""
     message = gmail.get_message(message_id)
     headers = get_headers(message)
 
-    # Guards first. If one fires we do nothing except record why.
+    # Guards first.
     reason = skip_reason(message, headers, gmail.address)
     if reason:
         return "skipped", {"reason": reason}
@@ -55,9 +56,24 @@ def process(gmail: Gmail, message_id: str) -> tuple[str, dict]:
     ticket_id = db.upsert_ticket(message["threadId"], sender, headers.get("subject", ""))
     db.save_message(ticket_id, message_id, "in", sender, get_body(message))
 
-    # Reply in the same thread, then store our reply as an outgoing message
-    # so the dashboard later shows the whole conversation.
-    sent = gmail.send_reply(message, ACKNOWLEDGEMENT)
-    db.save_message(ticket_id, sent["id"], "out", gmail.address, ACKNOWLEDGEMENT)
-    db.update_ticket(ticket_id, "answered")
-    return "processed", {"action": "acknowledged"}
+    # A human already took over this thread: stay out of it.
+    thread = gmail.get_thread(message["threadId"])
+    if gmail.is_escalated(thread):
+        return "skipped", {"reason": "thread is escalated to a human"}
+
+    # Ask the AI (plus rules) what to do.
+    decision = decide(format_thread(thread, gmail.address), has_attachments(message))
+
+    # Send the reply (a real answer, or the holding acknowledgement when escalating).
+    sent = gmail.send_reply(message, decision.reply)
+    db.save_message(ticket_id, sent["id"], "out", gmail.address, decision.reply)
+
+    if decision.action == "escalate":
+        gmail.add_label(message_id, ESCALATED_LABEL)
+        db.update_ticket(
+            ticket_id, "escalated", decision.section, decision.proposed_action
+        )
+    else:
+        db.update_ticket(ticket_id, "answered", decision.section)
+
+    return "processed", decision.model_dump()
