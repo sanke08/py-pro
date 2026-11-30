@@ -83,6 +83,28 @@ def update_ticket(
         )
 
 
+def list_sections() -> list[dict]:
+    """List every knowledge base section with its entry titles (an index for the AI)."""
+    with connect() as conn:
+        return conn.execute(
+            """
+            select section, array_agg(title order by title) as titles
+            from knowledge_base
+            group by section
+            order by section
+            """
+        ).fetchall()
+
+
+def get_section(section: str) -> list[dict]:
+    """Return all entries (title + content) of one section."""
+    with connect() as conn:
+        return conn.execute(
+            "select title, content from knowledge_base where section = %s order by title",
+            (section,),
+        ).fetchall()
+
+
 def save_message(
     ticket_id: int, gmail_message_id: str, direction: str, from_address: str, body: str
 ) -> None:
