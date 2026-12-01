@@ -4,6 +4,7 @@ No Gmail and no poller: we call decide() directly.
 Run:  uv run python -m evals.run_evals
 """
 
+import sys
 from dataclasses import dataclass
 
 from pydantic_evals import Case, Dataset
@@ -50,8 +51,16 @@ dataset = Dataset(
 
 
 def main() -> None:
-    # 4 cases at a time, so the run is fast but stays under rate limits.
-    report = dataset.evaluate_sync(run_pipeline, max_concurrency=4)
+    # Optional: run only some cases, e.g.  python -m evals.run_evals angry-refund seam-split
+    # (useful on the Gemini free tier, which allows only a few requests per minute).
+    wanted = sys.argv[1:]
+    if wanted:
+        dataset.cases = [c for c in dataset.cases if c.name in wanted]
+
+    # ONE case at a time: it keeps us under rate limits, and pydantic-ai's
+    # run_sync breaks when several cases run in parallel threads
+    # ("bound to a different event loop").
+    report = dataset.evaluate_sync(run_pipeline, max_concurrency=1)
     report.print(include_input=False, include_output=True, include_durations=False)
 
 
